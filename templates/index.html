@@ -75,6 +75,9 @@
             {{ tool('compress-image', '📷', 'Comprimir imagem', 'Diminua fotos e imagens JPG, PNG e WebP.',
                     'image-level max-size image-format strip-metadata estimate',
                     'Imagens que já estão mais comprimidas do que o nível escolhido ficam como estão. Várias imagens saem num ZIP.') }}
+            {{ tool('convert-image', '🔁', 'Converter imagem', 'Troque entre PNG, JPG, JPEG e ICO.',
+                    'convert-format',
+                    'Aceita PNG, JPG, JPEG e ICO, e converte para qualquer um deles. O JPG não guarda transparência: ela vira fundo branco. O ICO sai quadrado, com vários tamanhos (até 256 px). Várias imagens saem num ZIP.') }}
             {{ tool('remove-background', '🪄', 'Remover fundo', 'Deixe só o objeto principal, com fundo transparente ou de outra cor.',
                     'background bg-format preview',
                     ('' if bg_model_ready else 'Na primeira vez, o EuAmoPDF baixa o modelo de IA (' ~ bg_model_mb ~ ' MB), o que pode levar alguns minutos; depois tudo funciona sem internet. ')
@@ -209,6 +212,15 @@
                 <option value="jpeg">JPG: fotos, funciona em qualquer lugar</option>
                 <option value="webp">WebP: o menor arquivo, bom para sites</option>
                 <option value="png">PNG: capturas de tela e imagens com transparência</option>
+            </select>
+        </div>
+        <div class="field" data-field="convert-format" hidden>
+            <label for="convert-format">Converter para</label>
+            <select name="convert_format" id="convert-format">
+                <option value="png" selected>PNG: capturas de tela e imagens com transparência</option>
+                <option value="jpg">JPG: fotos, arquivo menor, sem transparência</option>
+                <option value="jpeg">JPEG: igual ao JPG, com a extensão .jpeg</option>
+                <option value="ico">ICO: ícone de programa ou favicon de site</option>
             </select>
         </div>
         <div class="field" data-field="strip-metadata" hidden>

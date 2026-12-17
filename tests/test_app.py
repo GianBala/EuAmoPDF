@@ -338,6 +338,132 @@ def compress_image(client, *files, **form):
     return post(client, "compress-image", *files, **form)
 
 
+def convert_image(client, *files, **form):
+    return post(client, "convert-image", *files, **form)
+
+
+SOURCES = {  # extensão: (nome do formato no Pillow, modo, como gravar)
+    "png": ("PNG", "RGBA", "PNG"), "jpg": ("JPEG", "RGB", "JPEG"), "jpeg": ("JPEG", "RGB", "JPEG"), "ico": ("ICO", "RGBA", "ICO"),
+}
+TARGET_FORMATS = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "ico": "ICO"}
+
+
+def source_image(ext, size=(120, 80)):
+    _, mode, fmt = SOURCES[ext]
+    img = Image.new(mode, size, (200, 30, 30, 255) if mode == "RGBA" else (200, 30, 30))
+    buf = io.BytesIO()
+    img.save(buf, fmt, **({"sizes": [(min(size),) * 2]} if fmt == "ICO" else {}))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("target", TARGET_FORMATS)
+@pytest.mark.parametrize("source", SOURCES)
+def test_convert_image_between_png_jpg_jpeg_and_ico(client, source, target):
+    """Todas as combinações entre PNG, JPG, JPEG e ICO."""
+    original = source_image(source, size=(64, 64) if source == "ico" else (120, 80))
+    r = convert_image(client, (f"foto.{source}", original), convert_format=target)
+    assert r.status_code == 200
+    assert r.headers["Content-Disposition"].endswith(f"filename=foto.{target}")
+    img = opened(r.data)
+    assert img.format == TARGET_FORMATS[target]
+    if target != "ico":
+        assert img.size == opened(original).size  # a imagem não muda de tamanho
+        assert img.convert("RGB").getpixel((5, 5)) == pytest.approx((200, 30, 30), abs=8)  # nem de cor
+    if SOURCES[source][0] == TARGET_FORMATS[target]:
+        assert r.data == original  # já estava no formato: não é regravada
+        assert "já estava" in unquote(r.headers["X-Mensagem"])
+    else:
+        assert "Convertida para" in unquote(r.headers["X-Mensagem"])
+
+
+def test_convert_image_goes_by_the_content_not_by_the_name(client):
+    """Uma foto JPEG chamada .png é JPEG de verdade: converter para JPG não pode regravá-la."""
+    photo = make_photo((200, 100))
+    r = convert_image(client, ("foto.png", photo), convert_format="jpg")
+    assert r.data == photo and "já estava" in unquote(r.headers["X-Mensagem"])
+    assert opened(convert_image(client, ("foto.png", photo), convert_format="png").data).format == "PNG"
+
+
+def test_convert_image_to_jpg_puts_the_transparency_on_white(client):
+    img = Image.new("RGBA", (40, 40), (0, 0, 0, 0))
+    ImageDraw.Draw(img).rectangle((20, 0, 39, 39), fill=(255, 0, 0, 255))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    r = convert_image(client, ("logo.png", buf.getvalue()), convert_format="jpg")
+    out = opened(r.data)
+    assert out.mode == "RGB" and out.getpixel((5, 20)) == (255, 255, 255)  # o transparente, e não preto
+    assert out.getpixel((30, 20))[0] > 240 and out.getpixel((30, 20))[1] < 20
+    assert "fundo branco" in unquote(r.headers["X-Mensagem"])
+    assert "fundo branco" not in unquote(convert_image(client, ("a.png", make_image()), convert_format="jpg").headers["X-Mensagem"])
+
+
+def test_convert_image_keeps_the_transparency_between_png_and_ico(client):
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    ImageDraw.Draw(img).ellipse((8, 8, 55, 55), fill=(0, 128, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    ico = convert_image(client, ("a.png", buf.getvalue()), convert_format="ico").data
+    assert opened(ico).convert("RGBA").getpixel((0, 0))[3] == 0
+    back = opened(convert_image(client, ("a.ico", ico), convert_format="png").data)
+    assert back.mode == "RGBA" and back.getpixel((0, 0))[3] == 0 and back.getpixel((32, 32)) == (0, 128, 255, 255)
+
+
+def test_convert_image_to_ico_is_square_with_several_sizes(client):
+    """O ICO é quadrado: uma foto 400x200 cabe inteira num quadrado, sem esticar, com os tamanhos do Windows."""
+    img = Image.new("RGB", (400, 200), (255, 0, 0))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    ico = opened(convert_image(client, ("faixa.png", buf.getvalue()), convert_format="ico").data)
+    assert ico.size == (256, 256) and sorted(ico.info["sizes"]) == [(s, s) for s in (16, 24, 32, 48, 64, 128, 256)]
+    ico = ico.convert("RGBA")
+    assert ico.getpixel((128, 128)) == (255, 0, 0, 255)  # o meio é a imagem
+    assert ico.getpixel((128, 5))[3] == 0 and ico.getpixel((128, 250))[3] == 0  # em cima e embaixo, o quadrado vazio
+
+
+def test_convert_image_to_ico_handles_tiny_and_odd_images(client):
+    tiny = opened(convert_image(client, ("a.png", make_image(size=(8, 8))), convert_format="ico").data)
+    assert tiny.size == (16, 16)  # abaixo do menor tamanho de ícone, sobe para 16
+    odd = opened(convert_image(client, ("a.png", make_image(size=(100, 30))), convert_format="ico").data)
+    assert odd.size == (100, 100) and (100, 100) in odd.info["sizes"]  # o tamanho da própria imagem fica também
+    assert opened(convert_image(client, ("a.jpg", make_photo((1, 1))), convert_format="ico").data).size == (16, 16)
+
+
+def test_convert_image_keeps_the_photo_orientation_and_color_profile(client):
+    exif = Image.Exif()
+    exif[0x0112] = 6  # gira 90 graus
+    photo = make_photo((200, 100), exif=exif)
+    out = opened(convert_image(client, ("foto.jpg", photo), convert_format="png").data)
+    assert out.size == (100, 200)  # a foto sai em pé, como se vê no celular
+    assert opened(convert_image(client, ("foto.jpg", photo), convert_format="ico").data).size == (200, 200)
+
+
+def test_convert_image_many_files_come_in_a_zip(client):
+    files = [("um.png", source_image("png")), ("dois.jpg", source_image("jpg")), ("tres.ico", source_image("ico", (32, 32))),
+             ("um.jpeg", source_image("jpeg"))]
+    r = convert_image(client, *files, convert_format="png")
+    assert r.status_code == 200 and "Imagens_convertidas.zip" in r.headers["Content-Disposition"]
+    zipped = unzip(r.data)
+    assert sorted(zipped) == ["dois.png", "tres.png", "um.png", "um_2.png"]  # dois "um" não se sobrescrevem
+    assert all(Image.open(io.BytesIO(data)).format == "PNG" for data in zipped.values())
+    message = unquote(r.headers["X-Mensagem"])
+    assert "4 imagens convertidas para PNG" in message and "Uma já estava em PNG" in message
+
+
+def test_convert_image_refuses_what_it_does_not_convert(client):
+    png = source_image("png")
+    assert convert_image(client, ("a.png", png), convert_format="gif").status_code == 400  # destino que não existe
+    assert convert_image(client, ("a.png", png)).status_code == 400  # sem destino
+    assert convert_image(client, ("a.gif", make_image(fmt="GIF")), convert_format="png").status_code == 400  # origem não aceita
+    assert convert_image(client, ("a.png", b"isto nao e uma imagem"), convert_format="jpg").status_code == 400
+    assert convert_image(client, ("a.ico", b"\x00\x00\x01\x00lixo"), convert_format="png").status_code == 400
+
+
+def test_convert_image_is_offered_for_the_four_formats(client):
+    page = client.get("/").get_data(as_text=True)
+    assert 'data-action="convert-image"' in page and 'data-accept=".png,.jpg,.jpeg,.ico"' in page
+    assert all(f'<option value="{target}"' in page.split('id="convert-format"')[1].split("</select>")[0] for target in TARGET_FORMATS)
+
+
 def test_compress_image_levels_get_progressively_smaller(client):
     photo = make_photo()
     sizes = [len(compress_image(client, ("foto.jpg", photo), image_level=level).data)

@@ -1857,6 +1857,68 @@ def compress_images(files, form, tmp):
     return *pack(results, "Imagens_comprimidas.zip"), message
 
 
+# formato escolhido: (formato do Pillow, extensão do arquivo). JPG e JPEG são o mesmo formato
+CONVERT_TARGETS = {'png': ('PNG', '.png'), 'jpg': ('JPEG', '.jpg'), 'jpeg': ('JPEG', '.jpeg'), 'ico': ('ICO', '.ico')}
+ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)  # os tamanhos que o Windows e os navegadores pedem; 256 é o máximo do ICO
+
+
+def to_icon(img):
+    """Ícone com vários tamanhos a partir da imagem. O ICO é quadrado e vai até 256 px: a imagem cabe
+    inteira, centralizada num quadrado transparente, em vez de ficar esticada."""
+    img = img.convert('RGBA')
+    side = min(max(max(img.size), ICO_SIZES[0]), ICO_SIZES[-1])
+    if max(img.size) != side:
+        scale = side / max(img.size)
+        img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.Resampling.LANCZOS)
+    square = Image.new('RGBA', (side, side), (0, 0, 0, 0))
+    square.paste(img, ((side - img.width) // 2, (side - img.height) // 2))
+    buf = io.BytesIO()
+    square.save(buf, 'ICO', sizes=[(s, s) for s in sorted({s for s in ICO_SIZES if s <= side} | {side})])
+    return buf.getvalue()
+
+
+def convert_image(path, target):
+    """Devolve (bytes, extensão, aviso ou None, se ficou como estava). Uma imagem que já está no formato
+    pedido sai como está: regravar um JPEG o perderia um pouco mais, e o PNG e o ICO não ganham nada."""
+    fmt, ext = CONVERT_TARGETS[target]
+    if fmt == 'ICO':
+        img, source = open_image(path)
+        if source == 'ICO':
+            return path.read_bytes(), ext, None, True
+        return to_icon(img), ext, None, False
+    # sem tamanho máximo nem remoção de dados: "changed" só diz se o formato muda
+    img, _, options, changed = prepare_image(path, None, fmt, False)
+    if not changed:
+        return path.read_bytes(), ext, None, True
+    note = "a transparência virou fundo branco, porque o JPG não guarda transparência"         if fmt == 'JPEG' and has_alpha(img) else None
+    return encode_image(img, fmt, 95, None, options), ext, note, False
+
+
+def convert_images(files, form, tmp):
+    target = form.get('convert_format')
+    if target not in CONVERT_TARGETS:
+        raise UserError("Escolha o formato para o qual converter.")
+    name = target.upper()
+    results, notes, kept = [], set(), 0
+    for path, base in files:
+        data, ext, note, unchanged = convert_image(path, target)
+        results.append((base, ext, data))
+        kept += unchanged
+        if note:
+            notes.add(note)
+    if len(files) == 1:
+        message = f"A imagem já estava em {name} e ficou como estava." if kept else f"Convertida para {name}."
+    else:
+        message = f"{len(files)} imagens convertidas para {name}."
+        if kept == 1:
+            message += f" Uma já estava em {name} e ficou como estava."
+        elif kept:
+            message += f" {kept} já estavam em {name} e ficaram como estavam."
+    if notes:
+        message += " Atenção: " + "; ".join(sorted(notes)) + "."
+    return *pack(results, "Imagens_convertidas.zip"), message
+
+
 # --- REMOVER FUNDO ---
 # Modelo de IA ISNet (projeto DIS, licença Apache-2.0), no formato ONNX publicado pelo rembg.
 # É baixado só na primeira vez e conferido pelo SHA-256; as imagens nunca saem do computador.
@@ -2187,12 +2249,14 @@ EXCEL = ('.xls', '.xlsx', '.ods', '.csv')
 POWERPOINT = ('.ppt', '.pptx', '.odp')
 IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.tif', '.tiff')
 WEB_IMAGES = ('.jpg', '.jpeg', '.png', '.webp')
+CONVERTIBLE_IMAGES = ('.png', '.jpg', '.jpeg', '.ico')
 
 # ação: (função, extensões aceitas, aceita vários arquivos)
 ACTIONS = {
     "merge-pdf": (merge_pdf, PDF, True),
     "compress-pdf": (compress_pdf, PDF, False),
     "compress-image": (compress_images, WEB_IMAGES, True),
+    "convert-image": (convert_images, CONVERTIBLE_IMAGES, True),
     "remove-background": (remove_backgrounds, WEB_IMAGES, True),
     "ocr-pdf": (ocr_pdf, PDF, False),
     "protect-pdf": (protect_pdf, PDF, False),
