@@ -1473,6 +1473,32 @@ def test_pdf_to_word_converts_one_file_at_a_time(tmp_path, monkeypatch):
     assert not errors and state["most"] == 1
 
 
+def scanned_pdf(pages=2, text=False):
+    doc = pymupdf.open()
+    for _ in range(pages):
+        page = doc.new_page()
+        page.insert_image(page.rect, stream=make_image(size=(300, 400)))
+        if text:
+            page.insert_text((72, 100), "Legenda da foto")
+    return doc.tobytes()
+
+
+def test_pdf_to_word_warns_when_the_pdf_is_scanned(client):
+    """Um PDF só de imagens saía como um .docx só com as imagens, sem dizer nada: quem esperava um
+    Word editável não percebia. O OCR deixa o texto selecionável antes da conversão."""
+    r = post(client, "pdf-to-word", ("scan.pdf", scanned_pdf()))
+    assert r.status_code == 200
+    assert "OCR" in unquote(r.headers["X-Mensagem"])
+    assert unzip(r.data)["word/document.xml"].decode().count("<pic:pic") == 2
+
+
+def test_pdf_to_word_does_not_warn_about_ocr_when_there_is_text(client):
+    assert "X-Mensagem" not in post(client, "pdf-to-word", ("foto.pdf", scanned_pdf(text=True))).headers
+    blank = pymupdf.open()
+    blank.new_page()
+    assert "X-Mensagem" not in post(client, "pdf-to-word", ("branco.pdf", blank.tobytes())).headers
+
+
 def make_table_pdf(rows):
     """PDF com uma tabela de bordas desenhadas, como as geradas por planilhas."""
     doc = pymupdf.open()

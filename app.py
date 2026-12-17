@@ -747,6 +747,10 @@ def pdf_to_word(files, form, tmp):
     if annotated:
         pdf.bake()
     pdf_chars = text_chars(page.get_text() for page in pdf)
+    notes = []
+    if not pdf_chars and any(page.get_images() for page in pdf):
+        notes.append("Este PDF é escaneado e não tem texto: o Word recebe só as imagens das páginas. "
+                     "Use o OCR antes para ter o texto editável.")
     if name_fonts(pdf) or annotated:
         path = tmp / 'entrada_word.pdf'
         pdf.save(path)
@@ -773,8 +777,9 @@ def pdf_to_word(files, form, tmp):
     if share < WORD_MIN_TEXT:
         share, out, blocks = max((share, out, None), convert(tmp / 'saida2.docx', parse_stream_table=False), key=lambda r: r[0])
     fix_docx(out, blocks)
-    lost = ["Parte do texto do PDF pode não ter sido convertida: confira o documento."] if share < WORD_MIN_TEXT else []
-    return out.read_bytes(), f"{base}.docx", *lost
+    if share < WORD_MIN_TEXT:
+        notes.append("Parte do texto do PDF pode não ter sido convertida: confira o documento.")
+    return out.read_bytes(), f"{base}.docx", *([' '.join(notes)] if notes else [])
 
 
 def pdf_to_jpg(files, form, tmp):
