@@ -1425,6 +1425,89 @@ def test_pdf_to_word_converts_once_when_no_text_is_lost(client, monkeypatch):
     assert calls == [{}]
 
 
+def page_sizes(docx_bytes):
+    """(largura, altura) em pontos de cada seção do .docx."""
+    xml = unzip(docx_bytes)["word/document.xml"].decode()
+    return [(int(w) / 20, int(h) / 20) for w, h in re.findall(r'<w:pgSz w:w="(\d+)" w:h="(\d+)"', xml)]
+
+
+def test_pdf_to_word_shrinks_pages_bigger_than_word_accepts(client):
+    """O Word só aceita página de até 22 polegadas (1584 pt) e corrigia sozinho a que passava disso: uma
+    planta A1 saía com altura negativa, e uma A0 com 93 pt. A página é reduzida para caber, com aviso."""
+    doc = pymupdf.open()
+    doc.new_page(width=595, height=842).insert_text((72, 100), "Pagina A4")
+    doc.new_page(width=1684, height=2384).insert_text((100, 200), "Planta A1", fontsize=60)
+    doc.new_page(width=2384, height=3370).insert_text((100, 200), "Planta A0", fontsize=60)
+    r = post(client, "pdf-to-word", ("planta.pdf", doc.tobytes()))
+    assert r.status_code == 200
+    sizes = page_sizes(r.data)
+    assert len(sizes) == 3 and all(max(size) <= euamopdf.WORD_MAX_PAGE for size in sizes)
+    assert sizes[0] == (595, 842)  # a que já cabia não muda
+    for (w, h), (full_w, full_h) in zip(sizes[1:], [(1684, 2384), (2384, 3370)]):
+        assert w / h == pytest.approx(full_w / full_h, rel=0.01)  # a proporção fica
+    xml = unzip(r.data)["word/document.xml"].decode()
+    assert all(text in xml for text in ("Pagina A4", "Planta A1", "Planta A0"))
+    assert "2 página(s)" in unquote(r.headers["X-Mensagem"])
+
+
+def test_pdf_to_word_shrinks_a_page_that_is_big_only_after_rotation(client):
+    doc = pymupdf.open()
+    page = doc.new_page(width=1000, height=2000)
+    page.insert_text((72, 100), "Faixa girada", fontsize=40)
+    page.set_rotation(90)  # na tela fica 2000 x 1000
+    sizes = page_sizes(post(client, "pdf-to-word", ("faixa.pdf", doc.tobytes())).data)
+    assert sizes[0][0] == euamopdf.WORD_MAX_PAGE and sizes[0][0] > sizes[0][1]
+
+
+def test_pdf_to_word_does_not_touch_pages_that_fit(client):
+    r = post(client, "pdf-to-word", ("doc.pdf", make_pdf(2)))
+    assert page_sizes(r.data) == [(595, 842)] * 2
+    assert "X-Mensagem" not in r.headers
+
+
+def test_fit_pages_to_word_leaves_the_document_alone_when_everything_fits():
+    doc = pymupdf.open()
+    doc.new_page(width=1584, height=1584)  # exatamente o limite
+    fitted, reduced = euamopdf.fit_pages_to_word(doc)
+    assert fitted is doc and reduced == 0
+
+
+def scanned_pdf(pages=2, text=False):
+    doc = pymupdf.open()
+    for _ in range(pages):
+        page = doc.new_page()
+        page.insert_image(page.rect, stream=make_image(size=(300, 400)))
+        if text:
+            page.insert_text((72, 100), "Legenda da foto")
+    return doc.tobytes()
+
+
+def test_pdf_to_word_warns_when_the_pdf_is_scanned(client):
+    """Um PDF só de imagens saía como um .docx só com as imagens, sem dizer nada: quem esperava um
+    Word editável não percebia. O OCR deixa o texto selecionável antes da conversão."""
+    r = post(client, "pdf-to-word", ("scan.pdf", scanned_pdf()))
+    assert r.status_code == 200
+    assert "OCR" in unquote(r.headers["X-Mensagem"])
+    assert unzip(r.data)["word/document.xml"].decode().count("<pic:pic") == 2
+
+
+def test_pdf_to_word_does_not_warn_about_ocr_when_there_is_text(client):
+    assert "X-Mensagem" not in post(client, "pdf-to-word", ("foto.pdf", scanned_pdf(text=True))).headers
+    blank = pymupdf.open()
+    blank.new_page()
+    assert "X-Mensagem" not in post(client, "pdf-to-word", ("branco.pdf", blank.tobytes())).headers
+
+
+def test_pdf_to_word_joins_the_warnings_in_one_message(client, fake_pdf2docx):
+    """O cabeçalho X-Mensagem leva uma mensagem só: os avisos da mesma conversão vêm juntos."""
+    calls, texts = fake_pdf2docx
+    texts += ["x", "x"]
+    doc = pymupdf.open()
+    doc.new_page(width=2000, height=2000).insert_text((72, 100), "Pagina grande com bastante texto")
+    message = unquote(post(client, "pdf-to-word", ("g.pdf", doc.tobytes())).headers["X-Mensagem"])
+    assert "reduzidas" in message and "Parte do texto" in message
+
+
 def test_pdf_to_word_converts_one_file_at_a_time(tmp_path, monkeypatch):
     """O pdf2docx guarda a rotação da página numa variável de classe: duas conversões ao mesmo tempo
     (o servidor usa threads) poderiam usar a matriz uma da outra."""
@@ -1471,32 +1554,6 @@ def test_pdf_to_word_converts_one_file_at_a_time(tmp_path, monkeypatch):
     for t in threads:
         t.join()
     assert not errors and state["most"] == 1
-
-
-def scanned_pdf(pages=2, text=False):
-    doc = pymupdf.open()
-    for _ in range(pages):
-        page = doc.new_page()
-        page.insert_image(page.rect, stream=make_image(size=(300, 400)))
-        if text:
-            page.insert_text((72, 100), "Legenda da foto")
-    return doc.tobytes()
-
-
-def test_pdf_to_word_warns_when_the_pdf_is_scanned(client):
-    """Um PDF só de imagens saía como um .docx só com as imagens, sem dizer nada: quem esperava um
-    Word editável não percebia. O OCR deixa o texto selecionável antes da conversão."""
-    r = post(client, "pdf-to-word", ("scan.pdf", scanned_pdf()))
-    assert r.status_code == 200
-    assert "OCR" in unquote(r.headers["X-Mensagem"])
-    assert unzip(r.data)["word/document.xml"].decode().count("<pic:pic") == 2
-
-
-def test_pdf_to_word_does_not_warn_about_ocr_when_there_is_text(client):
-    assert "X-Mensagem" not in post(client, "pdf-to-word", ("foto.pdf", scanned_pdf(text=True))).headers
-    blank = pymupdf.open()
-    blank.new_page()
-    assert "X-Mensagem" not in post(client, "pdf-to-word", ("branco.pdf", blank.tobytes())).headers
 
 
 def make_table_pdf(rows):

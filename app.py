@@ -733,9 +733,25 @@ def name_fonts(doc):
     return renamed
 
 
+WORD_MAX_PAGE = 1584  # pontos: o Word não aceita página com mais de 22 polegadas de lado
+
 # O pdf2docx guarda a matriz de rotação da página numa variável de classe, e o servidor atende vários
 # pedidos ao mesmo tempo: duas conversões ao mesmo tempo poderiam usar a matriz uma da outra
 PDF2DOCX_LOCK = threading.Lock()
+
+
+def fit_pages_to_word(pdf):
+    """Cópia do PDF com as páginas maiores que o Word aceita (plantas, pôsteres: A1, A0) reduzidas para
+    caber. O pdf2docx grava o tamanho original, e o Word o corrigia sozinho: uma página A1 saía com
+    altura negativa, e uma A0 com 93 pt. Devolve (PDF, quantas páginas foram reduzidas)."""
+    scales = [min(1, WORD_MAX_PAGE / max(page.rect.width, page.rect.height)) for page in pdf]
+    if all(scale == 1 for scale in scales):
+        return pdf, 0
+    fitted = pymupdf.open()
+    for page, scale in zip(pdf, scales):
+        new = fitted.new_page(width=page.rect.width * scale, height=page.rect.height * scale)
+        new.show_pdf_page(new.rect, pdf, page.number)
+    return fitted, sum(scale < 1 for scale in scales)
 
 
 def pdf_to_word(files, form, tmp):
@@ -751,7 +767,10 @@ def pdf_to_word(files, form, tmp):
     if not pdf_chars and any(page.get_images() for page in pdf):
         notes.append("Este PDF é escaneado e não tem texto: o Word recebe só as imagens das páginas. "
                      "Use o OCR antes para ter o texto editável.")
-    if name_fonts(pdf) or annotated:
+    pdf, reduced = fit_pages_to_word(pdf)
+    if reduced:
+        notes.append(f"{reduced} página(s) passavam do tamanho máximo do Word (55,9 cm) e foram reduzidas para caber.")
+    if name_fonts(pdf) or annotated or reduced:
         path = tmp / 'entrada_word.pdf'
         pdf.save(path)
     from pdf2docx import Converter  # importação lenta: só quando usada
