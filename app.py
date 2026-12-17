@@ -733,6 +733,11 @@ def name_fonts(doc):
     return renamed
 
 
+# O pdf2docx guarda a matriz de rotação da página numa variável de classe, e o servidor atende vários
+# pedidos ao mesmo tempo: duas conversões ao mesmo tempo poderiam usar a matriz uma da outra
+PDF2DOCX_LOCK = threading.Lock()
+
+
 def pdf_to_word(files, form, tmp):
     path, base = files[0]
     pdf = open_pdf(path)
@@ -749,13 +754,14 @@ def pdf_to_word(files, form, tmp):
 
     def convert(out, **options):
         """(parte do texto que chegou, .docx, blocos do nível de cima como (página, tipo, retângulo))."""
-        cv = Converter(str(path))
-        try:
-            cv.convert(str(out), **options)
-            blocks = [(page.id, type(block).__name__, tuple(block.bbox)) for page in getattr(cv, 'pages', [])
-                      if not page.skip_parsing for section in page.sections for column in section for block in column.blocks]
-        finally:
-            cv.close()
+        with PDF2DOCX_LOCK:
+            cv = Converter(str(path))
+            try:
+                cv.convert(str(out), **options)
+                blocks = [(page.id, type(block).__name__, tuple(block.bbox)) for page in getattr(cv, 'pages', [])
+                          if not page.skip_parsing for section in page.sections for column in section for block in column.blocks]
+            finally:
+                cv.close()
         return docx_text_share(pdf_chars, out), out, blocks
 
     # A detecção de tabelas sem bordas do pdf2docx às vezes descarta o texto de tabelas com bordas

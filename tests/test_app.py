@@ -1425,6 +1425,54 @@ def test_pdf_to_word_converts_once_when_no_text_is_lost(client, monkeypatch):
     assert calls == [{}]
 
 
+def test_pdf_to_word_converts_one_file_at_a_time(tmp_path, monkeypatch):
+    """O pdf2docx guarda a rotação da página numa variável de classe: duas conversões ao mesmo tempo
+    (o servidor usa threads) poderiam usar a matriz uma da outra."""
+    docx = pytest.importorskip("docx")
+    import pdf2docx
+    import threading
+    state = {"now": 0, "most": 0}
+    guard = threading.Lock()
+
+    class Converter:
+        def __init__(self, path):
+            pass
+
+        def convert(self, out, **options):
+            with guard:
+                state["now"] += 1
+                state["most"] = max(state["most"], state["now"])
+            time.sleep(0.05)
+            document = docx.Document()
+            document.add_paragraph("Pagina 1 Pagina 2 Pagina 3")
+            document.save(out)
+            with guard:
+                state["now"] -= 1
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pdf2docx, "Converter", Converter)
+    errors = []
+
+    def run(n):
+        folder = tmp_path / str(n)
+        folder.mkdir()
+        path = folder / "in.pdf"
+        path.write_bytes(make_pdf(3))
+        try:
+            euamopdf.pdf_to_word([(path, "doc")], {}, folder)
+        except Exception as e:  # a thread não propaga a falha sozinha
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and state["most"] == 1
+
+
 def make_table_pdf(rows):
     """PDF com uma tabela de bordas desenhadas, como as geradas por planilhas."""
     doc = pymupdf.open()
