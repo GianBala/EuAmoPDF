@@ -733,6 +733,27 @@ def name_fonts(doc):
     return renamed
 
 
+WORD_MAX_PAGE = 1584  # pontos: o Word não aceita página com mais de 22 polegadas de lado
+
+# O pdf2docx guarda a matriz de rotação da página numa variável de classe, e o servidor atende vários
+# pedidos ao mesmo tempo: duas conversões ao mesmo tempo poderiam usar a matriz uma da outra
+PDF2DOCX_LOCK = threading.Lock()
+
+
+def fit_pages_to_word(pdf):
+    """Cópia do PDF com as páginas maiores que o Word aceita (plantas, pôsteres: A1, A0) reduzidas para
+    caber. O pdf2docx grava o tamanho original, e o Word o corrigia sozinho: uma página A1 saía com
+    altura negativa, e uma A0 com 93 pt. Devolve (PDF, quantas páginas foram reduzidas)."""
+    scales = [min(1, WORD_MAX_PAGE / max(page.rect.width, page.rect.height)) for page in pdf]
+    if all(scale == 1 for scale in scales):
+        return pdf, 0
+    fitted = pymupdf.open()
+    for page, scale in zip(pdf, scales):
+        new = fitted.new_page(width=page.rect.width * scale, height=page.rect.height * scale)
+        new.show_pdf_page(new.rect, pdf, page.number)
+    return fitted, sum(scale < 1 for scale in scales)
+
+
 def pdf_to_word(files, form, tmp):
     path, base = files[0]
     pdf = open_pdf(path)
@@ -742,20 +763,28 @@ def pdf_to_word(files, form, tmp):
     if annotated:
         pdf.bake()
     pdf_chars = text_chars(page.get_text() for page in pdf)
-    if name_fonts(pdf) or annotated:
+    notes = []
+    if not pdf_chars and any(page.get_images() for page in pdf):
+        notes.append("Este PDF é escaneado e não tem texto: o Word recebe só as imagens das páginas. "
+                     "Use o OCR antes para ter o texto editável.")
+    pdf, reduced = fit_pages_to_word(pdf)
+    if reduced:
+        notes.append(f"{reduced} página(s) passavam do tamanho máximo do Word (55,9 cm) e foram reduzidas para caber.")
+    if name_fonts(pdf) or annotated or reduced:
         path = tmp / 'entrada_word.pdf'
         pdf.save(path)
     from pdf2docx import Converter  # importação lenta: só quando usada
 
     def convert(out, **options):
         """(parte do texto que chegou, .docx, blocos do nível de cima como (página, tipo, retângulo))."""
-        cv = Converter(str(path))
-        try:
-            cv.convert(str(out), **options)
-            blocks = [(page.id, type(block).__name__, tuple(block.bbox)) for page in getattr(cv, 'pages', [])
-                      if not page.skip_parsing for section in page.sections for column in section for block in column.blocks]
-        finally:
-            cv.close()
+        with PDF2DOCX_LOCK:
+            cv = Converter(str(path))
+            try:
+                cv.convert(str(out), **options)
+                blocks = [(page.id, type(block).__name__, tuple(block.bbox)) for page in getattr(cv, 'pages', [])
+                          if not page.skip_parsing for section in page.sections for column in section for block in column.blocks]
+            finally:
+                cv.close()
         return docx_text_share(pdf_chars, out), out, blocks
 
     # A detecção de tabelas sem bordas do pdf2docx às vezes descarta o texto de tabelas com bordas
@@ -767,8 +796,9 @@ def pdf_to_word(files, form, tmp):
     if share < WORD_MIN_TEXT:
         share, out, blocks = max((share, out, None), convert(tmp / 'saida2.docx', parse_stream_table=False), key=lambda r: r[0])
     fix_docx(out, blocks)
-    lost = ["Parte do texto do PDF pode não ter sido convertida: confira o documento."] if share < WORD_MIN_TEXT else []
-    return out.read_bytes(), f"{base}.docx", *lost
+    if share < WORD_MIN_TEXT:
+        notes.append("Parte do texto do PDF pode não ter sido convertida: confira o documento.")
+    return out.read_bytes(), f"{base}.docx", *([' '.join(notes)] if notes else [])
 
 
 def pdf_to_jpg(files, form, tmp):
