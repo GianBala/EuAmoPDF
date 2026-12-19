@@ -1424,6 +1424,8 @@ def test_pdf_to_word_column_sections_work_in_any_editor(tmp_path):
     signature = next(i for i, p in enumerate(texts) if "aluno" in "".join(t.text for t in p.iter(qn("w:t"))))
     after = texts[signature + 1]
     assert after.find(f".//{qn('w:br')}").get(qn("w:type")) == "column"  # a segunda assinatura vai para a outra coluna
+    assert after.find(f"{qn('w:pPr')}/{qn('w:spacing')}").get(qn("w:lineRule")) == "exact"  # a quebra de coluna não ocupa uma linha
+    assert after.find(f"{qn('w:pPr')}/{qn('w:rPr')}/{qn('w:sz')}").get(qn("w:val")) == "2"
     for paragraph in texts:
         if paragraph.find(f".//{qn('w:sectPr')}") is not None and not "".join(t.text for t in paragraph.iter(qn("w:t"))):
             assert paragraph.find(f"{qn('w:pPr')}/{qn('w:spacing')}").get(qn("w:lineRule")) == "exact"
@@ -1596,6 +1598,87 @@ def test_fit_pages_to_word_leaves_the_document_alone_when_everything_fits():
     doc.new_page(width=1584, height=1584)  # exatamente o limite
     fitted, reduced = euamopdf.fit_pages_to_word(doc)
     assert fitted is doc and reduced == 0
+
+
+LEFT_COLUMN = ["alfa bravo charlie delta echo foxtrot", "golf hotel india juliet kilo lima", "mike november oscar papa quebec", "romeo sierra tango"]
+RIGHT_COLUMN = ["omega sigma tau upsilon phi chi", "psi rho pi xi nu mu lambda", "kappa iota theta eta zeta epsilon", "delta gamma beta"]
+
+
+def two_column_pdf(background=True):
+    """Duas colunas de texto justificado como as do Google Docs: o espaço que sobra em cada linha fica
+    entre as palavras, cada uma um texto separado, e o fundo branco do tamanho da página vem antes."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    if background:
+        page.draw_rect(page.rect, color=None, fill=(1, 1, 1))
+    page.insert_text((200, 60), "Titulo do artigo", fontsize=16)
+    font = pymupdf.Font("helv")
+    for lines, (x0, x1) in ((LEFT_COLUMN, (60, 290)), (RIGHT_COLUMN, (300, 530))):  # uma coluna inteira, depois a outra
+        for i, line in enumerate(lines):
+            words, y = line.split(), 120 + 14 * i
+            if i == len(lines) - 1:  # a última linha do parágrafo não é justificada
+                page.insert_text((x0, y), line, fontsize=10)
+                continue
+            widths = [font.text_length(word, 10) for word in words]
+            x, gap = x0, (x1 - x0 - sum(widths)) / (len(words) - 1)
+            for word, width in zip(words, widths):
+                page.insert_text((x, y), word + " ", fontsize=10)  # com o espaço depois, como no Google Docs
+                x += width + gap
+    return doc.tobytes()
+
+
+def test_pdf_to_word_keeps_two_columns_of_justified_text(client):
+    """O MuPDF parte a linha justificada em uma palavra por pedaço, e o Google Docs ainda põe um fundo
+    branco do tamanho da página: o pdf2docx via uma página de uma coluna só, com o texto das duas
+    colunas misturado em uma tabela. Agora são duas colunas, cada uma na sua ordem."""
+    xml = unzip(post(client, "pdf-to-word", ("artigo.pdf", two_column_pdf())).data)["word/document.xml"].decode()
+    assert re.search(r'<w:cols [^>]*w:num="2"', xml) and "<w:tbl>" not in xml
+    words = " ".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", xml)).split()
+    for column in (LEFT_COLUMN[:3], RIGHT_COLUMN[:3]):
+        positions = [words.index(word) for line in column for word in line.split()]
+        assert positions == sorted(positions)
+
+
+def test_drop_page_backgrounds_removes_the_white_page_rectangle():
+    pdf = pymupdf.open(stream=two_column_pdf(), filetype="pdf")
+    page = pdf[0]
+    page.draw_line((100, 300), (400, 300))  # uma linha de verdade, que não pode sair
+    before = page.get_text()
+    assert euamopdf.drop_page_backgrounds(pdf) == 1
+    assert [d["rect"] for d in page.get_drawings()] == [pymupdf.Rect(100, 300, 400, 300)]
+    assert page.get_text() == before
+
+
+def test_drop_page_backgrounds_keeps_a_colored_background_and_the_rest_of_the_page():
+    pdf = pymupdf.open(stream=two_column_pdf(background=False), filetype="pdf")
+    pdf[0].draw_rect(pdf[0].rect, color=None, fill=(0.9, 0.9, 0.6))  # o amarelo aparece no Word
+    pdf[0].draw_rect(pymupdf.Rect(50, 50, 200, 100), color=(0, 0, 0), fill=(1, 1, 1))  # uma caixa branca
+    assert euamopdf.drop_page_backgrounds(pdf) == 0
+    assert len(pdf[0].get_drawings()) == 2
+
+
+def test_join_line_fragments_joins_the_pieces_of_a_justified_line():
+    page = pymupdf.open(stream=two_column_pdf(), filetype="pdf")[0]
+    raw = page.get_text("rawdict", flags=64)["blocks"]
+    assert sum(len(block["lines"]) for block in raw if block["type"] == 0) > 20  # uma palavra por linha
+    blocks = euamopdf.join_line_fragments(raw)
+    lines = [["".join(c["c"] for s in line["spans"] for c in s["chars"]).strip() for line in block["lines"]] for block in blocks]
+    assert lines == [["Titulo do artigo"], LEFT_COLUMN, RIGHT_COLUMN]
+
+
+def test_join_line_fragments_leaves_alone_a_line_that_does_not_reach_the_edge():
+    """Uma linha com um vão grande no meio (um preço à direita de um nome) que não vai até a borda do
+    texto do bloco não é justificada: fica em pedaços, como o pdf2docx a entende melhor."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((60, 100), "Item de uma lista bem comprida que vai ate o fim", fontsize=10)
+    page.insert_text((60, 114), "Cafe", fontsize=10)
+    page.insert_text((150, 114), "R$ 5,00", fontsize=10)
+    page.insert_text((60, 128), "Pao", fontsize=10)
+    page.insert_text((150, 128), "R$ 2,00", fontsize=10)
+    raw = page.get_text("rawdict", flags=64)["blocks"]
+    before = [len(block["lines"]) for block in raw]
+    assert [len(block["lines"]) for block in euamopdf.join_line_fragments(raw)] == before
 
 
 def scanned_pdf(pages=2, text=False):

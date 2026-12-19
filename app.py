@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request, send_file
 from werkzeug.exceptions import HTTPException
 import base64
+import contextlib
 import functools
 import hashlib
 import io
@@ -595,14 +596,23 @@ def side_by_side(body, tables):
         i = group[-1] + 1
 
 
+HAIR_FONT = '<w:sz w:val="2"/><w:szCs w:val="2"/>'  # 1 pt
+
+
 def fix_sections(body):
     """O pdf2docx grava texto lado a lado (duas assinaturas) como duas seções de colunas, a segunda
     começando na próxima coluna: o LibreOffice não conhece esse tipo de quebra e começava uma página
     nova. Elas viram uma seção só, com uma quebra de coluna. E o parágrafo vazio que guarda uma quebra
     de seção, numa página já cheia, abria uma página em branco: ele passa a ter 1 pt de altura (linha e
-    fonte), e o separador vazio entre ele e uma tabela sai."""
+    fonte), e o separador vazio entre ele e uma tabela sai. O que leva a quebra de coluna também."""
     from docx.oxml import parse_xml
     from docx.oxml.ns import nsdecls, qn
+
+    def tiny(paragraph):
+        """Parágrafo de 1 pt: linha exata e marca de parágrafo na fonte mínima."""
+        spacing = paragraph.get_or_add_pPr().get_or_add_spacing()
+        for name, value in (('before', '0'), ('after', '0'), ('line', '20'), ('lineRule', 'exact')):
+            spacing.set(qn(f'w:{name}'), value)
 
     def columns(sect):
         cols = sect.find(qn('w:cols'))
@@ -620,18 +630,21 @@ def fix_sections(body):
                 start = before.find(qn('w:type'))
                 kind.set(qn('w:val'), start.get(qn('w:val')) if start is not None else 'nextPage')
                 before.getparent().remove(before)
-                previous.append(parse_xml(f'<w:r {nsdecls("w")}><w:br w:type="column"/></w:r>'))
+                if blank(previous):
+                    # o parágrafo vazio que leva a quebra de coluna ocupava uma linha da coluna cheia,
+                    # e a última linha dela ia para a coluna ao lado
+                    tiny(previous)
+                    previous.get_or_add_pPr().append(parse_xml(f'<w:rPr {nsdecls("w")}>{HAIR_FONT}</w:rPr>'))
+                previous.append(parse_xml(f'<w:r {nsdecls("w")}><w:rPr>{HAIR_FONT}</w:rPr><w:br w:type="column"/></w:r>'))
         previous = paragraph
     for paragraph in body.findall(qn('w:p')):
         sect = paragraph.find(f"{qn('w:pPr')}/{qn('w:sectPr')}")
         if sect is None or ''.join(t.text or '' for t in paragraph.iter(qn('w:t'))).strip():
             continue
-        spacing = paragraph.get_or_add_pPr().get_or_add_spacing()
-        for name, value in (('before', '0'), ('after', '0'), ('line', '20'), ('lineRule', 'exact')):
-            spacing.set(qn(f'w:{name}'), value)
+        tiny(paragraph)
         if sect.getprevious() is None or sect.getprevious().tag != qn('w:rPr'):
             # o LibreOffice mede o parágrafo vazio pela fonte da marca de parágrafo
-            sect.addprevious(parse_xml(f'<w:rPr {nsdecls("w")}><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr>'))
+            sect.addprevious(parse_xml(f'<w:rPr {nsdecls("w")}>{HAIR_FONT}</w:rPr>'))
         separator = paragraph.getprevious()  # entre uma tabela e a quebra, a própria quebra fecha a tabela
         if separator is not None and blank(separator) and separator.getprevious() is not None \
                 and separator.getprevious().tag == qn('w:tbl'):
@@ -754,6 +767,98 @@ def fit_pages_to_word(pdf):
     return fitted, sum(scale < 1 for scale in scales)
 
 
+def drop_page_backgrounds(pdf):
+    """Tira o retângulo branco do tamanho da página que o Google Docs (e outros) desenha atrás do
+    conteúdo, e devolve em quantas páginas ele havia. O pdf2docx o conta como um elemento da página
+    inteira: a página vira uma linha e uma coluna só, o texto em duas colunas sai embaralhado e a
+    tabela que cruza as colunas, quebrada. Só o fundo branco: o colorido aparece no documento."""
+    def backdrop(page, drawing):
+        rect = drawing['rect']
+        return drawing['type'] == 'f' and drawing['fill'] and min(drawing['fill']) >= 0.99 \
+            and rect.width >= 0.98 * page.rect.width and rect.height >= 0.98 * page.rect.height
+
+    found = 0
+    for page in pdf:
+        drawings = page.get_drawings()
+        backdrops = [d for d in drawings if backdrop(page, d)]
+        if not backdrops:
+            continue
+        # A redação remove todo desenho que toque a área: ela tem de ser um canto onde só há o fundo.
+        # O texto e as imagens ficam como estão (opções da redação abaixo)
+        corners = [pymupdf.Rect(x, y, x + 1, y + 1) for x in (0, page.rect.width - 1) for y in (0, page.rect.height - 1)]
+        free = next((c for c in corners if all(backdrop(page, d) or not d['rect'].intersects(c) for d in drawings)), None)
+        if free is None:
+            continue
+        page.add_redact_annot(free)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, text=pymupdf.PDF_REDACT_TEXT_NONE,
+                              graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED)
+        found += 1
+    return found
+
+
+def join_line_fragments(blocks):
+    """O MuPDF parte a linha de texto justificado em um pedaço por palavra quando o espaço entre elas é
+    grande. O pdf2docx não os junta: eles viram tabelas de uma linha, ou palavras fora de ordem, e os
+    pedaços das duas colunas se misturam. Junta, em cada bloco, os pedaços da linha que vai até a
+    borda direita do bloco (a justificada). E tira da conta do tamanho o espaço largo do fim dessa
+    linha: ele passava por baixo da tabela ao lado, e a página deixava de ter duas colunas."""
+    def solid_end(line):
+        ends = [c['bbox'][2] for span in line['spans'] for c in span['chars'] if not c['c'].isspace()]
+        return max(ends) if ends else line['bbox'][2]
+
+    for block in blocks:
+        if block.get('type', 0) != 0 or not block.get('lines'):
+            continue
+        right = max(solid_end(line) for line in block['lines'])
+        rows = []
+        for line in block['lines']:
+            row = rows[-1] if rows else None
+            if row and row[-1]['dir'] == line['dir'] == (1.0, 0.0) and row[-1]['wmode'] == line['wmode']:
+                (_, y0, x1, y1), (u0, v0, _, v1) = row[-1]['bbox'], line['bbox']
+                size = max((span['size'] for span in line['spans']), default=10)
+                if min(y1, v1) - max(y0, v0) >= 0.5 * min(y1 - y0, v1 - v0) and -1 <= u0 - x1 <= 6 * size:
+                    row.append(line)
+                    continue
+            rows.append([line])
+        lines = []
+        for row in rows:
+            line = row[0]
+            if len(row) > 1 and solid_end(row[-1]) >= right - 2:  # a justificada: vai até a borda do bloco
+                x0, y0, x1, y1 = line['bbox']
+                for other in row[1:]:
+                    line['spans'] = line['spans'] + other['spans']
+                    x1, y0, y1 = max(x1, other['bbox'][2]), min(y0, other['bbox'][1]), max(y1, other['bbox'][3])
+                line['bbox'] = (x0, y0, x1, y1)
+                lines.append(line)
+            else:
+                lines.extend(row)
+        # Num bloco justificado, o espaço do fim da linha é largo e passava da borda do texto. Cortá-lo
+        # da conta do tamanho de uma linha comum estreitaria o parágrafo, e o Word quebraria mais linhas
+        if len(lines) > 1 and sum(solid_end(line) >= right - 2 for line in lines) * 2 > len(lines):
+            for line in lines:
+                span, end = line['spans'][-1], solid_end(line)
+                if line['dir'] == (1.0, 0.0) and end >= right - 2 and span['bbox'][2] - end > 2:
+                    span['bbox'] = (*span['bbox'][:2], end, span['bbox'][3])
+                    line['bbox'] = (*line['bbox'][:2], end, line['bbox'][3])
+        block['lines'] = lines
+    return blocks
+
+
+@contextlib.contextmanager
+def joined_lines():
+    """Durante a conversão, o pdf2docx recebe as linhas justificadas inteiras (join_line_fragments).
+    Quem chama já tem o PDF2DOCX_LOCK: o ajuste é de classe e vale para todos os pedidos."""
+    from pdf2docx.page.RawPageFitz import RawPageFitz
+    original = getattr(RawPageFitz, '_preprocess_text', None)
+    if original is not None:
+        RawPageFitz._preprocess_text = lambda self, **settings: join_line_fragments(original(self, **settings))
+    try:
+        yield
+    finally:
+        if original is not None:
+            RawPageFitz._preprocess_text = original
+
+
 def pdf_to_word(files, form, tmp):
     path, base = files[0]
     pdf = open_pdf(path)
@@ -762,6 +867,7 @@ def pdf_to_word(files, form, tmp):
     annotated = any(page.first_annot or page.first_widget for page in pdf)
     if annotated:
         pdf.bake()
+    backdrops = drop_page_backgrounds(pdf)
     pdf_chars = text_chars(page.get_text() for page in pdf)
     notes = []
     if not pdf_chars and any(page.get_images() for page in pdf):
@@ -770,14 +876,14 @@ def pdf_to_word(files, form, tmp):
     pdf, reduced = fit_pages_to_word(pdf)
     if reduced:
         notes.append(f"{reduced} página(s) passavam do tamanho máximo do Word (55,9 cm) e foram reduzidas para caber.")
-    if name_fonts(pdf) or annotated or reduced:
+    if name_fonts(pdf) or annotated or reduced or backdrops:
         path = tmp / 'entrada_word.pdf'
         pdf.save(path)
     from pdf2docx import Converter  # importação lenta: só quando usada
 
     def convert(out, **options):
         """(parte do texto que chegou, .docx, blocos do nível de cima como (página, tipo, retângulo))."""
-        with PDF2DOCX_LOCK:
+        with PDF2DOCX_LOCK, joined_lines():
             cv = Converter(str(path))
             try:
                 cv.convert(str(out), **options)
