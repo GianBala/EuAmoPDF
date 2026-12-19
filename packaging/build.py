@@ -134,7 +134,7 @@ def post(base, action, filename, data, path='/convert'):
 
 def check_tools(base):
     with urllib.request.urlopen(base + '/') as page, urllib.request.urlopen(base + '/static/estilo.css') as css:
-        assert b'EuAmoPDF' in page.read() and css.status == 200, 'interface (templates/static) não embutida'
+        assert b'DocManager' in page.read() and css.status == 200, 'interface (templates/static) não embutida'
     doc = pymupdf.open()
     doc.new_page().insert_text((72, 100), 'Ola mundo', fontsize=30)
     text_pdf = doc.tobytes()
